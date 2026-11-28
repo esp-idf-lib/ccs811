@@ -265,8 +265,8 @@ esp_err_t ccs811_enable_interrupt(ccs811_dev_t *dev, bool enabled);
  * The interrupt is disabled by default.
  *
  * @param dev pointer to the sensor device data structure
- * @param low threshold LOW to MEDIUM  (>  400, default 1500)
- * @param high threshold MEDIUM to HIGH (< 8192, default 2500)
+ * @param low threshold LOW to MEDIUM  (>= 400, default 1500)
+ * @param high threshold MEDIUM to HIGH (<= 8192, default 2500)
  * @param hysteresis hysteresis value (default 50)
  * @returns ESP_OK on success
  */

@@ -5,7 +5,7 @@ eil_check_idf_has_esp_drivers()
 idf_component_register(
     SRCS ccs811.c
     INCLUDE_DIRS .
-    REQUIRES i2cdev log esp_idf_lib_helpers freertos
+    REQUIRES i2cdev log freertos
 )
 
 include(eil_ci)

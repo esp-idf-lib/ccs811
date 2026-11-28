@@ -38,10 +38,10 @@
  *
  * BSD Licensed as described in the file LICENSE
  */
+#include <math.h>
 #include <string.h>
 #include <inttypes.h>
 #include <esp_log.h>
-#include <esp_idf_lib_helpers.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -94,10 +94,10 @@ static const char *TAG = "ccs811";
 
 typedef struct
 {
-    uint8_t reserved_1 : 2;
-    uint8_t int_thresh : 1; // interrupt if new ALG_RESULT_DAT crosses on of the thresholds
-    uint8_t int_datardy: 1; // interrupt if new sample is ready in ALG_RESULT_DAT
-    uint8_t drive_mode : 3; // mode number binary coded
+    uint8_t drive_mode : 3; // mode number binary coded, bits 2:0
+    uint8_t int_thresh : 1; // interrupt if new ALG_RESULT_DAT crosses one of the thresholds
+    uint8_t int_datardy : 1; // interrupt if new sample is ready in ALG_RESULT_DAT
+    uint8_t reserved : 3;   // bits 7:5, must be written as zero
 } ccs811_meas_mode_reg_t;
 
 #define CHECK(x) do { esp_err_t __; if ((__ = x) != ESP_OK) return __; } while (0)
@@ -171,16 +171,16 @@ static esp_err_t ccs811_enable_threshold(ccs811_dev_t *dev, bool enabled)
 
     ccs811_meas_mode_reg_t reg;
 
-    // first, enable/disable the data ready interrupt
-    CHECK(ccs811_enable_interrupt(dev, enabled));
-
     I2C_DEV_TAKE_MUTEX(&dev->i2c_dev);
 
     // read measurement mode register value
     I2C_DEV_CHECK(&dev->i2c_dev, read_reg_nolock(dev, CCS811_REG_MEAS_MODE, (uint8_t *)&reg, 1));
 
-    // second, enable/disable the threshold interrupt mode
+    // the threshold interrupt replaces the data ready one: with both enabled the
+    // pin would also fire on every new sample
+    reg.int_datardy = false;
     reg.int_thresh = enabled;
+    reg.reserved = 0;
 
     // write back measurement mode register
     I2C_DEV_CHECK_LOGE(&dev->i2c_dev,
@@ -202,7 +202,7 @@ static esp_err_t ccs811_check_error_status(ccs811_dev_t *dev)
     // check status register
     I2C_DEV_CHECK(&dev->i2c_dev, read_reg_nolock(dev, CCS811_REG_STATUS, &status, 1));
 
-    if (!status & CCS811_STATUS_ERROR)
+    if (!(status & CCS811_STATUS_ERROR))
     {
         // everything is fine
         I2C_DEV_GIVE_MUTEX(&dev->i2c_dev);
@@ -269,9 +269,7 @@ esp_err_t ccs811_init_desc(ccs811_dev_t *dev, uint8_t addr, i2c_port_t port, gpi
     dev->i2c_dev.addr = addr;
     dev->i2c_dev.cfg.sda_io_num = sda_gpio;
     dev->i2c_dev.cfg.scl_io_num = scl_gpio;
-#if HELPER_TARGET_IS_ESP32
     dev->i2c_dev.cfg.master.clk_speed = I2C_FREQ_HZ;
-#endif
     dev->i2c_dev.timeout_ticks = I2CDEV_MAX_STRETCH_TIME;
 
     return i2c_dev_create_mutex(&dev->i2c_dev);
@@ -367,6 +365,7 @@ esp_err_t ccs811_set_mode(ccs811_dev_t *dev, ccs811_mode_t mode)
     I2C_DEV_CHECK(&dev->i2c_dev, read_reg_nolock(dev, CCS811_REG_MEAS_MODE, (uint8_t *)&reg, 1));
 
     reg.drive_mode = mode;
+    reg.reserved = 0;
 
     // write back measurement mode register
     I2C_DEV_CHECK_LOGE(&dev->i2c_dev,
@@ -468,7 +467,20 @@ esp_err_t ccs811_get_ntc_resistance(ccs811_dev_t *dev, uint32_t r_ref,
     uint16_t v_ref = (uint16_t) (data[0]) << 8 | data[1];
     uint16_t v_ntc = (uint16_t) (data[2]) << 8 | data[3];
 
-    *res = (v_ntc * r_ref / v_ref);
+    if (!v_ref)
+    {
+        ESP_LOGE(TAG, "The reference voltage is zero, the NTC is not connected");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    // the product of two 16-bit codes and a megaohm reference does not fit 32 bits
+    uint64_t r = (uint64_t)v_ntc * r_ref / v_ref;
+    if (r > UINT32_MAX)
+    {
+        ESP_LOGE(TAG, "The NTC resistance does not fit 32 bits");
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    *res = (uint32_t)r;
 
     return ESP_OK;
 }
@@ -477,6 +489,12 @@ esp_err_t ccs811_set_environmental_data(ccs811_dev_t *dev,
                                         float temperature, float humidity)
 {
     CHECK_ARG(dev);
+    if (!isfinite(temperature) || !isfinite(humidity)
+            || temperature < -25.0f || temperature > 50.0f || humidity < 0.0f || humidity > 100.0f)
+    {
+        ESP_LOGE(TAG, "Environmental data out of range: %.1f deg.C, %.1f %%RH", temperature, humidity);
+        return ESP_ERR_INVALID_ARG;
+    }
 
     uint16_t hum_conv = humidity * 512.0f + 0.5f;
     uint16_t temp_conv = (temperature + 25.0f) * 512.0f + 0.5f;
@@ -509,7 +527,7 @@ esp_err_t ccs811_set_eco2_thresholds(ccs811_dev_t *dev, uint16_t low,
         return ccs811_enable_threshold(dev, false);
 
     // check parameters
-    if (low < CCS_ECO2_RANGE_MIN || high > CCS_ECO2_RANGE_MAX || low > high || !hysteresis)
+    if (low < CCS_ECO2_RANGE_MIN || high > CCS_ECO2_RANGE_MAX || low >= high || !hysteresis)
     {
         ESP_LOGE(TAG, "Wrong threshold parameters");
         CHECK(ccs811_enable_threshold(dev, false));
@@ -542,7 +560,8 @@ esp_err_t ccs811_enable_interrupt(ccs811_dev_t *dev, bool enabled)
     I2C_DEV_CHECK(&dev->i2c_dev, read_reg_nolock(dev, CCS811_REG_MEAS_MODE, (uint8_t *)&reg, 1));
 
     reg.int_datardy = enabled;
-    reg.int_thresh = false;      // threshold mode must not enabled
+    reg.int_thresh = false;      // threshold mode must not be enabled
+    reg.reserved = 0;
 
     // write back measurement mode register
     I2C_DEV_CHECK(&dev->i2c_dev, write_reg_nolock(dev, CCS811_REG_MEAS_MODE, (uint8_t *)&reg, 1));
